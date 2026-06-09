@@ -84,6 +84,31 @@ struct HpPip {
 #[derive(Resource, Default)]
 struct AttackCooldown(f32);
 
+#[derive(States, Clone, PartialEq, Eq, Hash, Debug, Default)]
+enum Phase {
+    #[default]
+    Fighting,
+    RoundEnd,
+    MatchOver,
+}
+
+#[derive(Resource, Default)]
+struct Score {
+    you: u32,
+    rival: u32,
+}
+
+#[derive(Resource)]
+struct RoundTimer(Timer);
+
+#[derive(Component)]
+struct Banner;
+
+#[derive(Component)]
+struct ScoreText;
+
+const ROUNDS_TO_WIN: u32 = 3;
+
 const POKE_COOLDOWN: f32 = 0.45;
 const POKE_RANGE: f32 = 52.0;
 
@@ -99,6 +124,9 @@ fn main() {
             ..default()
         }))
         .init_resource::<AttackCooldown>()
+        .init_resource::<Score>()
+        .insert_resource(RoundTimer(Timer::from_seconds(1.4, TimerMode::Once)))
+        .init_state::<Phase>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
@@ -107,10 +135,13 @@ fn main() {
                 player_attack,
                 update_blades,
                 rival_brain,
-                fade_afterimages,
-                update_hp_bars,
-            ),
+                check_round_over,
+            )
+                .run_if(in_state(Phase::Fighting)),
         )
+        .add_systems(Update, (fade_afterimages, update_hp_bars))
+        .add_systems(Update, round_end_tick.run_if(in_state(Phase::RoundEnd)))
+        .add_systems(Update, rematch.run_if(in_state(Phase::MatchOver)))
         .run();
 }
 
@@ -172,6 +203,22 @@ fn setup(mut commands: Commands) {
         Sprite::from_color(STEEL, Vec2::splat(26.0)),
         Transform::from_xyz(0.0, 160.0, 1.0)
             .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)),
+    ));
+
+    // Score and banner text.
+    commands.spawn((
+        ScoreText,
+        Text2d::new("0  -  0"),
+        TextFont::from_font_size(30.0),
+        TextColor(GOLD),
+        Transform::from_xyz(0.0, ARENA_RADIUS + 40.0, 5.0),
+    ));
+    commands.spawn((
+        Banner,
+        Text2d::new(""),
+        TextFont::from_font_size(48.0),
+        TextColor(GOLD),
+        Transform::from_xyz(0.0, 0.0, 6.0),
     ));
 
     // Segmented HP bars: yours bottom-left (crimson), rival's top-right (steel).
@@ -485,6 +532,120 @@ fn rival_brain(
             };
         }
     }
+}
+
+fn check_round_over(
+    mut next_phase: ResMut<NextState<Phase>>,
+    mut score: ResMut<Score>,
+    mut timer: ResMut<RoundTimer>,
+    fighters: Query<(&Health, Option<&Rival>)>,
+    mut banner: Query<(&mut Text2d, &mut TextColor), With<Banner>>,
+    mut score_text: Query<&mut Text2d, (With<ScoreText>, Without<Banner>)>,
+) {
+    let mut you_down = false;
+    let mut rival_down = false;
+    for (health, is_rival) in &fighters {
+        if health.hp <= 0 {
+            if is_rival.is_some() {
+                rival_down = true;
+            } else {
+                you_down = true;
+            }
+        }
+    }
+    if !you_down && !rival_down {
+        return;
+    }
+
+    let (Ok((mut text, mut color)), Ok(mut score_t)) =
+        (banner.single_mut(), score_text.single_mut())
+    else {
+        return;
+    };
+    if rival_down {
+        score.you += 1;
+        text.0 = "ROUND: CRIMSON".into();
+        color.0 = CRIMSON;
+    } else {
+        score.rival += 1;
+        text.0 = "ROUND: STEEL".into();
+        color.0 = STEEL;
+    }
+    score_t.0 = format!("{}  -  {}", score.you, score.rival);
+    info!("round over, score {}-{}", score.you, score.rival);
+    timer.0 = Timer::from_seconds(1.4, TimerMode::Once);
+    next_phase.set(Phase::RoundEnd);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn round_end_tick(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut timer: ResMut<RoundTimer>,
+    score: Res<Score>,
+    mut next_phase: ResMut<NextState<Phase>>,
+    mut banner: Query<(&mut Text2d, &mut TextColor), With<Banner>>,
+    mut player: Query<(&mut Player, &mut Health, &mut Transform), Without<Rival>>,
+    mut rival: Query<(&mut Rival, &mut Health, &mut Transform), Without<Player>>,
+    cleanup: Query<Entity, Or<(With<Blade>, With<Afterimage>)>>,
+) {
+    timer.0.tick(time.delta());
+    if !timer.0.is_finished() {
+        return;
+    }
+    let Ok((mut text, mut color)) = banner.single_mut() else {
+        return;
+    };
+
+    if score.you >= ROUNDS_TO_WIN || score.rival >= ROUNDS_TO_WIN {
+        if score.you >= ROUNDS_TO_WIN {
+            text.0 = "VICTORY\nyou read every move\npress R to rematch".into();
+            color.0 = GOLD;
+        } else {
+            text.0 = "OUTPLAYED\nit read you first\npress R to rematch".into();
+            color.0 = STEEL;
+        }
+        next_phase.set(Phase::MatchOver);
+        return;
+    }
+
+    // Reset the round.
+    for entity in &cleanup {
+        commands.entity(entity).despawn();
+    }
+    if let Ok((mut player, mut hp, mut tf)) = player.single_mut() {
+        hp.hp = hp.max;
+        tf.translation = Vec3::new(0.0, -160.0, 1.0);
+        player.dash_left = 0.0;
+        player.dash_cd = 0.0;
+    }
+    if let Ok((mut rival, mut hp, mut tf)) = rival.single_mut() {
+        hp.hp = hp.max;
+        tf.translation = Vec3::new(0.0, 160.0, 1.0);
+        rival.state = RivalState::Stalk;
+        rival.lunge_cd = 1.5;
+    }
+    text.0 = "".into();
+    next_phase.set(Phase::Fighting);
+}
+
+fn rematch(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut score: ResMut<Score>,
+    mut timer: ResMut<RoundTimer>,
+    mut next_phase: ResMut<NextState<Phase>>,
+    mut score_text: Query<&mut Text2d, With<ScoreText>>,
+) {
+    if !keys.just_pressed(KeyCode::KeyR) {
+        return;
+    }
+    *score = Score::default();
+    if let Ok(mut text) = score_text.single_mut() {
+        text.0 = "0  -  0".into();
+    }
+    // Reuse the round-end path to reset the arena cleanly.
+    timer.0 = Timer::from_seconds(0.01, TimerMode::Once);
+    next_phase.set(Phase::RoundEnd);
 }
 
 fn clamp_to_ring(p: Vec2) -> Vec2 {
