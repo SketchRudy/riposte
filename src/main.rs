@@ -30,7 +30,29 @@ struct Player {
 }
 
 #[derive(Component)]
-struct Rival;
+struct Rival {
+    state: RivalState,
+    lunge_cd: f32,    // hidden from the player — tracking it in your head IS the game
+    strafe_dir: f32,  // current circling direction
+    rethink: f32,     // time until it may flip strafe direction
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RivalState {
+    Stalk,
+    Windup { left: f32 },
+    Lunge { dir: Vec2, left: f32, has_hit: bool },
+    Recover { left: f32 },
+}
+
+const RIVAL_SPEED: f32 = 230.0;
+const RIVAL_PREFERRED_RANGE: f32 = 160.0;
+const LUNGE_TRIGGER_RANGE: f32 = 215.0;
+const LUNGE_SPEED: f32 = 1150.0;
+const LUNGE_TIME: f32 = 0.22;
+const WINDUP_TIME: f32 = 0.42;
+const RECOVER_TIME: f32 = 0.85;
+const LUNGE_COOLDOWN: f32 = 2.6;
 
 /// Fading afterimage left behind during dashes.
 #[derive(Component)]
@@ -80,7 +102,14 @@ fn main() {
         .add_systems(Startup, setup)
         .add_systems(
             Update,
-            (move_player, player_attack, update_blades, fade_afterimages, update_hp_bars),
+            (
+                move_player,
+                player_attack,
+                update_blades,
+                rival_brain,
+                fade_afterimages,
+                update_hp_bars,
+            ),
         )
         .run();
 }
@@ -133,7 +162,12 @@ fn setup(mut commands: Commands) {
 
     // The rival: steel diamond, north position.
     commands.spawn((
-        Rival,
+        Rival {
+            state: RivalState::Stalk,
+            lunge_cd: 1.5,
+            strafe_dir: 1.0,
+            rethink: 1.0,
+        },
         Health { hp: 3, max: 3 },
         Sprite::from_color(STEEL, Vec2::splat(26.0)),
         Transform::from_xyz(0.0, 160.0, 1.0)
@@ -277,7 +311,7 @@ fn update_blades(
     mut commands: Commands,
     time: Res<Time>,
     mut blades: Query<(Entity, &mut Blade, &Transform, &mut Sprite)>,
-    mut rival: Query<(&Transform, &mut Health, &mut Sprite), (With<Rival>, Without<Blade>)>,
+    mut rival: Query<(&Rival, &Transform, &mut Health, &mut Sprite), Without<Blade>>,
 ) {
     for (entity, mut blade, blade_tf, mut sprite) in &mut blades {
         blade.ttl -= time.delta_secs();
@@ -290,32 +324,174 @@ fn update_blades(
         if blade.has_hit {
             continue;
         }
-        let Ok((rival_tf, mut health, mut rival_sprite)) = rival.single_mut() else {
+        let Ok((rival_state, rival_tf, mut health, mut rival_sprite)) = rival.single_mut()
+        else {
             continue;
         };
         let blade_pos = blade_tf.translation.truncate();
         let rival_pos = rival_tf.translation.truncate();
         if blade_pos.distance(rival_pos) < POKE_RANGE * 0.6 {
             blade.has_hit = true;
-            health.hp -= 1;
-            rival_sprite.color = Color::linear_rgb(9.0, 9.0, 10.0); // hit flash
-            info!("rival hit, hp={}", health.hp);
-            // Hit sparks.
             let mut rng = rand::thread_rng();
-            for _ in 0..8 {
-                let angle = rng.gen_range(0.0..std::f32::consts::TAU);
-                commands.spawn((
-                    Afterimage {
-                        ttl: 0.3,
-                        life: 0.3,
-                    },
-                    Sprite::from_color(GOLD, Vec2::splat(4.0)),
-                    Transform::from_translation(
-                        (rival_pos + Vec2::from_angle(angle) * 14.0).extend(1.6),
-                    ),
-                ));
+            // Guarded unless it's recovering from a whiffed lunge.
+            // Bait the lunge. Dodge it. THEN strike.
+            if matches!(rival_state.state, RivalState::Recover { .. }) {
+                health.hp -= 1;
+                rival_sprite.color = Color::linear_rgb(9.0, 9.0, 10.0); // hit flash
+                info!("rival hit, hp={}", health.hp);
+                for _ in 0..8 {
+                    let angle = rng.gen_range(0.0..std::f32::consts::TAU);
+                    commands.spawn((
+                        Afterimage { ttl: 0.3, life: 0.3 },
+                        Sprite::from_color(GOLD, Vec2::splat(4.0)),
+                        Transform::from_translation(
+                            (rival_pos + Vec2::from_angle(angle) * 14.0).extend(1.6),
+                        ),
+                    ));
+                }
+            } else {
+                info!("blocked");
+                // Steel sparks ricochet off the guard.
+                for _ in 0..5 {
+                    let angle = rng.gen_range(0.0..std::f32::consts::TAU);
+                    commands.spawn((
+                        Afterimage { ttl: 0.2, life: 0.2 },
+                        Sprite::from_color(STEEL, Vec2::splat(3.0)),
+                        Transform::from_translation(
+                            (rival_pos + Vec2::from_angle(angle) * 18.0).extend(1.6),
+                        ),
+                    ));
+                }
             }
         }
+    }
+}
+
+/// The rival's whole mind. Readable telegraphs, hidden cooldowns, honest whiffs.
+fn rival_brain(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut rival: Query<(&mut Rival, &mut Transform, &mut Sprite), Without<Player>>,
+    mut player: Query<(&mut Player, &mut Health, &Transform), Without<Rival>>,
+) {
+    let (Ok((mut rival, mut tf, mut sprite)), Ok((player_data, mut player_hp, player_tf))) =
+        (rival.single_mut(), player.single_mut())
+    else {
+        return;
+    };
+    let dt = time.delta_secs();
+    let pos = tf.translation.truncate();
+    let player_pos = player_tf.translation.truncate();
+    let to_player = player_pos - pos;
+    let dist = to_player.length();
+
+    rival.lunge_cd = (rival.lunge_cd - dt).max(0.0);
+
+    match rival.state {
+        RivalState::Stalk => {
+            sprite.color = STEEL;
+            // Circle the player at preferred range; drift in or out to hold it.
+            rival.rethink -= dt;
+            if rival.rethink <= 0.0 {
+                let mut rng = rand::thread_rng();
+                if rng.gen_bool(0.35) {
+                    rival.strafe_dir = -rival.strafe_dir;
+                }
+                rival.rethink = rng.gen_range(0.7..1.6);
+            }
+            let radial = to_player.normalize_or_zero();
+            let tangent = Vec2::new(-radial.y, radial.x) * rival.strafe_dir;
+            let range_err = (dist - RIVAL_PREFERRED_RANGE) / RIVAL_PREFERRED_RANGE;
+            let steer = (tangent + radial * range_err.clamp(-1.0, 1.0)).normalize_or_zero();
+            let next = pos + steer * RIVAL_SPEED * dt;
+            tf.translation = clamp_to_ring(next).extend(1.0);
+            tf.rotate_z(0.9 * dt);
+
+            // The bait: step into range while its lunge is up, and it WILL commit.
+            if rival.lunge_cd <= 0.0 && dist < LUNGE_TRIGGER_RANGE {
+                info!("rival windup");
+                rival.state = RivalState::Windup { left: WINDUP_TIME };
+            }
+        }
+        RivalState::Windup { left } => {
+            // Telegraph: blazes white, rears back slightly. This is your cue to dash.
+            sprite.color = Color::linear_rgb(8.0, 8.5, 10.0);
+            let recoil = -to_player.normalize_or_zero() * 40.0 * dt;
+            tf.translation += recoil.extend(0.0);
+            let left = left - dt;
+            if left <= 0.0 {
+                // Commits to where you ARE at this instant. Dash now and it whiffs.
+                rival.state = RivalState::Lunge {
+                    dir: to_player.normalize_or_zero(),
+                    left: LUNGE_TIME,
+                    has_hit: false,
+                };
+            } else {
+                rival.state = RivalState::Windup { left };
+            }
+        }
+        RivalState::Lunge {
+            dir,
+            left,
+            mut has_hit,
+        } => {
+            sprite.color = Color::linear_rgb(4.0, 6.0, 9.0);
+            let next = pos + dir * LUNGE_SPEED * dt;
+            tf.translation = clamp_to_ring(next).extend(1.0);
+            // Lunge trail.
+            commands.spawn((
+                Afterimage { ttl: 0.2, life: 0.2 },
+                Sprite::from_color(STEEL.with_alpha(0.5), Vec2::splat(26.0)),
+                Transform::from_translation(pos.extend(0.5)).with_rotation(tf.rotation),
+            ));
+            // Connect? Dash i-frames beat it.
+            if !has_hit && dist < 30.0 && player_data.dash_left <= 0.0 {
+                has_hit = true;
+                player_hp.hp -= 1;
+                info!("player hit, hp={}", player_hp.hp);
+                let mut rng = rand::thread_rng();
+                for _ in 0..10 {
+                    let a = rng.gen_range(0.0..std::f32::consts::TAU);
+                    commands.spawn((
+                        Afterimage { ttl: 0.35, life: 0.35 },
+                        Sprite::from_color(CRIMSON, Vec2::splat(5.0)),
+                        Transform::from_translation(
+                            (player_pos + Vec2::from_angle(a) * 16.0).extend(1.6),
+                        ),
+                    ));
+                }
+            }
+            let left = left - dt;
+            rival.state = if left <= 0.0 {
+                rival.lunge_cd = LUNGE_COOLDOWN;
+                info!("rival recovering");
+                RivalState::Recover {
+                    left: RECOVER_TIME,
+                }
+            } else {
+                RivalState::Lunge { dir, left, has_hit }
+            };
+        }
+        RivalState::Recover { left } => {
+            // Spent. Dim, slow, and — crucially — vulnerable. This is your window.
+            sprite.color = Color::linear_rgb(0.5, 0.8, 1.3);
+            let drift = -to_player.normalize_or_zero() * 40.0 * dt;
+            tf.translation = clamp_to_ring(pos + drift).extend(1.0);
+            let left = left - dt;
+            rival.state = if left <= 0.0 {
+                RivalState::Stalk
+            } else {
+                RivalState::Recover { left }
+            };
+        }
+    }
+}
+
+fn clamp_to_ring(p: Vec2) -> Vec2 {
+    if p.length() > ARENA_RADIUS - 16.0 {
+        p.normalize() * (ARENA_RADIUS - 16.0)
+    } else {
+        p
     }
 }
 
